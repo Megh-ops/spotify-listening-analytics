@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import sys
 from datetime import date
+from html import escape
+from math import ceil, expm1, log1p
 from pathlib import Path
 from typing import Any
 
 import anthropic
 import pandas as pd
 import plotly.express as px
+import pycountry
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -29,7 +32,7 @@ AI_PROVIDER = os.environ.get("AI_PROVIDER", "ollama").strip().lower()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 if AI_PROVIDER == "ollama":
-    AI_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:4b")
+    AI_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:4b-instruct")
 elif AI_PROVIDER == "anthropic":
     AI_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-5")
 else:
@@ -44,14 +47,37 @@ st.markdown(
             radial-gradient(ellipse at 12% 0%, rgba(29, 185, 84, 0.13), transparent 38%),
             #0e1117;
     }
-    div[data-testid="stMetric"] {
-        background: rgba(255, 255, 255, 0.045);
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 14px;
-        padding: 16px 18px;
+    .dashboard-card {
+        min-height: 142px;
+        padding: 18px 20px;
+        border: 1px solid rgba(29, 185, 84, 0.22);
+        border-radius: 16px;
+        background: linear-gradient(
+            145deg,
+            rgba(29, 185, 84, 0.13),
+            rgba(255, 255, 255, 0.035) 68%
+        );
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+        overflow-wrap: anywhere;
     }
-    div[data-testid="stMetric"] label {
+    .dashboard-card-label {
         color: #b7c1bd;
+        font-size: 0.76rem;
+        font-weight: 650;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+    }
+    .dashboard-card-value {
+        margin-top: 12px;
+        color: #f2fff5;
+        font-size: clamp(1.3rem, 2vw, 1.85rem);
+        font-weight: 750;
+        line-height: 1.15;
+    }
+    .dashboard-card-detail {
+        margin-top: 10px;
+        color: #b7c1bd;
+        font-size: 0.84rem;
     }
     </style>
     """,
@@ -68,6 +94,33 @@ def fetch(path: str, params: dict[str, Any]) -> Any:
     except RuntimeError as error:
         st.error(str(error))
         st.stop()
+
+
+def show_stat_cards(cards: list[tuple[str, str, str, str]]) -> None:
+    columns = st.columns(len(cards), gap="medium")
+    for column, (icon, label, value, detail) in zip(columns, cards):
+        safe_icon, safe_label = escape(icon), escape(label)
+        safe_value, safe_detail = escape(value), escape(detail)
+        with column:
+            st.markdown(
+                f"""
+                <div class="dashboard-card">
+                    <div class="dashboard-card-label">{safe_icon} {safe_label}</div>
+                    <div class="dashboard-card-value">{safe_value}</div>
+                    <div class="dashboard-card-detail">{safe_detail}</div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+
+def format_utc_date(value: Any) -> str:
+    if value is None:
+        return "No date available"
+    timestamp = pd.to_datetime(value, utc=True, errors="coerce")
+    if pd.isna(timestamp):
+        return "Unknown date"
+    return timestamp.strftime("%d %B %Y").lstrip("0")
 
 
 def date_filters() -> dict[str, str] | None:
@@ -91,61 +144,170 @@ def show_bar_chart(
     rows: list[dict[str, Any]],
     label_column: str,
     value_column: str = "listening_hours",
+    description: str = "",
 ) -> None:
-    st.subheader(title)
-    if not rows:
-        st.info("No records to show for this selection.")
-        return
-    frame = pd.DataFrame(rows).dropna(subset=[label_column, value_column])
-    if frame.empty:
-        st.info("No records to show for this selection.")
-        return
-    frame[value_column] = pd.to_numeric(frame[value_column], errors="coerce")
-    frame = frame.dropna(subset=[value_column]).sort_values(value_column)
-    if frame.empty:
-        st.info("No numeric values to show for this selection.")
-        return
+    with st.container(border=True):
+        st.subheader(title)
+        if description:
+            st.caption(description)
+        if not rows:
+            st.info("No records to show for this selection.")
+            return
+        frame = pd.DataFrame(rows).dropna(subset=[label_column, value_column])
+        if frame.empty:
+            st.info("No records to show for this selection.")
+            return
+        frame[value_column] = pd.to_numeric(frame[value_column], errors="coerce")
+        frame = frame.dropna(subset=[value_column]).sort_values(value_column)
+        if frame.empty:
+            st.info("No numeric values to show for this selection.")
+            return
 
-    chart = px.bar(
-        frame,
-        x=value_column,
-        y=label_column,
-        orientation="h",
-        text=value_column,
-        color=value_column,
-        color_continuous_scale=["#285d43", "#1db954", "#8ce5a9"],
-        hover_data={
-            column: True
-            for column in ("play_events", "unique_artists", "unique_items")
-            if column in frame.columns
-        },
-        labels={
-            value_column: "Listening hours",
-            label_column: "",
-            "play_events": "Play events",
-        },
-    )
-    chart.update_traces(
-        texttemplate="%{text:,.1f}h",
-        textposition="outside",
-        cliponaxis=False,
-        marker_line_width=0,
-    )
-    chart.update_layout(
-        template="plotly_dark",
-        height=max(300, min(520, 48 * len(frame) + 100)),
-        margin=dict(l=8, r=32, t=18, b=8),
-        showlegend=False,
-        coloraxis_showscale=False,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#e7eee9"),
-        xaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.10)", zeroline=False),
-        yaxis=dict(showgrid=False, automargin=True),
-    )
-    st.plotly_chart(chart, width="stretch", config={"displayModeBar": False})
-    with st.expander("View chart data"):
-        st.dataframe(frame, width="stretch", hide_index=True)
+        chart = px.bar(
+            frame,
+            x=value_column,
+            y=label_column,
+            orientation="h",
+            text=value_column,
+            color=value_column,
+            color_continuous_scale=["#285d43", "#1db954", "#8ce5a9"],
+            hover_data={
+                column: True
+                for column in ("play_events", "unique_artists", "unique_items")
+                if column in frame.columns
+            },
+            labels={
+                value_column: "Listening hours",
+                label_column: "",
+                "play_events": "Play events",
+            },
+        )
+        chart.update_traces(
+            texttemplate="%{text:,.1f}h",
+            textposition="outside",
+            cliponaxis=False,
+            marker_line_width=0,
+        )
+        chart.update_layout(
+            template="plotly_dark",
+            height=max(300, min(520, 48 * len(frame) + 100)),
+            margin=dict(l=8, r=32, t=18, b=8),
+            showlegend=False,
+            coloraxis_showscale=False,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="#e7eee9"),
+            xaxis=dict(showgrid=True, gridcolor="rgba(255,255,255,0.10)", zeroline=False),
+            yaxis=dict(showgrid=False, automargin=True),
+        )
+        st.plotly_chart(chart, width="stretch", config={"displayModeBar": False})
+        with st.expander("View chart data"):
+            st.dataframe(frame, width="stretch", hide_index=True)
+
+
+def show_country_globe(rows: list[dict[str, Any]]) -> None:
+    with st.container(border=True):
+        st.subheader("Listening by recorded country")
+        st.caption(
+            "The export records a connection country, not confirmed physical location. "
+            "VPN use can affect it. Hover over a highlighted country for details."
+        )
+        if not rows:
+            st.info("No recorded-country data to show for this selection.")
+            return
+
+        frame = pd.DataFrame(rows).dropna(subset=["country", "listening_hours"]).copy()
+        frame["country_code"] = frame["country"].astype(str).str.strip().str.upper()
+        country_records = frame["country_code"].map(
+            lambda code: pycountry.countries.get(alpha_2=code)
+        )
+        frame["country_iso3"] = country_records.map(
+            lambda country: country.alpha_3 if country else None
+        )
+        frame["country_name"] = country_records.map(
+            lambda country: country.name if country else None
+        )
+        frame["listening_hours"] = pd.to_numeric(
+            frame["listening_hours"], errors="coerce"
+        )
+        frame = frame.dropna(subset=["listening_hours"])
+        frame["log_listening_hours"] = frame["listening_hours"].map(log1p)
+        mapped_frame = frame.dropna(subset=["country_name"])
+
+        if mapped_frame.empty:
+            st.info("No recognized country codes can be displayed on the globe.")
+        else:
+            chart = px.choropleth(
+                mapped_frame,
+                locations="country_iso3",
+                locationmode="ISO-3",
+                color="log_listening_hours",
+                hover_name="country_name",
+                hover_data={
+                    "country_code": True,
+                    "country_iso3": False,
+                    "listening_hours": ":,.2f",
+                    "play_events": ":,",
+                    "unique_artists": ":,",
+                    "log_listening_hours": False,
+                },
+                color_continuous_scale=["#285d43", "#1db954", "#8ce5a9"],
+                labels={
+                    "country_code": "Export code",
+                    "listening_hours": "Listening hours",
+                    "play_events": "Play events",
+                    "unique_artists": "Unique artists",
+                    "log_listening_hours": "Listening hours (log scale)",
+                },
+            )
+            max_log_hours = float(mapped_frame["log_listening_hours"].max())
+            tick_values = [
+                tick for tick in range(ceil(max_log_hours) + 1) if tick <= max_log_hours
+            ]
+            chart.update_geos(
+                projection_type="orthographic",
+                showcoastlines=True,
+                coastlinecolor="rgba(231, 238, 233, 0.45)",
+                showcountries=True,
+                countrycolor="rgba(231, 238, 233, 0.25)",
+                showland=True,
+                landcolor="#202a25",
+                showocean=True,
+                oceancolor="#101820",
+                showframe=False,
+                bgcolor="rgba(0, 0, 0, 0)",
+                lataxis_showgrid=True,
+                lonaxis_showgrid=True,
+                lataxis_gridcolor="rgba(255, 255, 255, 0.08)",
+                lonaxis_gridcolor="rgba(255, 255, 255, 0.08)",
+            )
+            chart.update_layout(
+                template="plotly_dark",
+                height=460,
+                margin=dict(l=0, r=0, t=12, b=0),
+                paper_bgcolor="rgba(0, 0, 0, 0)",
+                font=dict(color="#e7eee9"),
+                coloraxis_colorbar=dict(
+                    title="Listening<br>hours",
+                    tickmode="array",
+                    tickvals=tick_values,
+                    ticktext=[f"{expm1(tick):,.0f}" for tick in tick_values],
+                ),
+            )
+            st.plotly_chart(chart, width="stretch", config={"displayModeBar": False})
+
+        with st.expander("View country data"):
+            display_frame = frame[
+                ["country_code", "country_name", "listening_hours"]
+            ].copy()
+            display_frame["country_name"] = display_frame["country_name"].fillna(
+                "Unknown / not mapped"
+            )
+            for column in ("play_events", "unique_artists"):
+                if column in frame.columns:
+                    display_frame[column] = frame[column]
+            display_frame = display_frame.drop(columns="log_listening_hours", errors="ignore")
+            st.dataframe(display_frame, width="stretch", hide_index=True)
 
 
 def show_catalog_cards(
@@ -195,18 +357,87 @@ summary = fetch("/api/v1/summary", filters or {})
 if summary["play_events"] == 0:
     st.warning("The database is empty. Import a Spotify history export before exploring.")
 
-metric_columns = st.columns(4)
-metric_columns[0].metric("Play events", f"{summary['play_events']:,}")
-metric_columns[1].metric("Listening hours", f"{summary['listening_hours']:,.1f}")
-metric_columns[2].metric("Unique artists", f"{summary['unique_artists']:,}")
-metric_columns[3].metric("Unique tracks/items", f"{summary['unique_items']:,}")
-
 yearly_rows = fetch("/api/v1/analytics/yearly", filters or {})
+top_rows = fetch(
+    "/api/v1/analytics/top-artists",
+    {"limit": 20, **(filters or {})},
+)
+country_rows = fetch("/api/v1/analytics/by-country", filters or {})
+device_rows = fetch("/api/v1/analytics/by-device", filters or {})
+location_rows = fetch("/api/v1/analytics/by-location-period", filters or {})
+ip_city_rows = fetch("/api/v1/analytics/by-ip-city", filters or {})
+
+yearly_frame = pd.DataFrame(yearly_rows).dropna(subset=["year"])
+if not yearly_frame.empty:
+    yearly_frame["year"] = yearly_frame["year"].astype(int).astype(str)
+
+period_start = format_utc_date(summary["first_played_at"])
+period_end = format_utc_date(summary["last_played_at"])
+st.caption(f"Listening period: {period_start} – {period_end} · UTC")
+
+st.subheader("Your listening at a glance")
+show_stat_cards(
+    [
+        ("▶", "Play events", f"{summary['play_events']:,}", "Recorded listening events"),
+        (
+            "◷",
+            "Listening time",
+            f"{summary['listening_hours']:,.1f} hours",
+            f"About {summary['listening_hours'] / 24:,.1f} full days",
+        ),
+        ("♫", "Artists", f"{summary['unique_artists']:,}", "Distinct artist names"),
+        ("▣", "Tracks & items", f"{summary['unique_items']:,}", "Distinct items in the export"),
+    ]
+)
+
+highlights: list[tuple[str, str, str, str]] = []
+if top_rows:
+    artist = top_rows[0]
+    highlights.append(
+        (
+            "🎤",
+            "Top artist",
+            str(artist["artist_name"]),
+            f"{artist['listening_hours']:,.1f} listening hours",
+        )
+    )
+if not yearly_frame.empty:
+    peak_year = yearly_frame.loc[yearly_frame["listening_hours"].idxmax()]
+    highlights.append(
+        (
+            "📈",
+            "Busiest year",
+            str(peak_year["year"]),
+            f"{peak_year['listening_hours']:,.1f} listening hours",
+        )
+    )
+if device_rows:
+    top_device = max(device_rows, key=lambda row: row["listening_hours"])
+    highlights.append(
+        (
+            "📱",
+            "Top platform",
+            str(top_device["device"]),
+            f"{top_device['listening_hours']:,.1f} listening hours",
+        )
+    )
+if country_rows:
+    top_country = max(country_rows, key=lambda row: row["listening_hours"])
+    highlights.append(
+        (
+            "🌍",
+            "Top recorded country",
+            str(top_country["country"]),
+            f"{top_country['listening_hours']:,.1f} hours · VPN may affect this",
+        )
+    )
+if highlights:
+    st.subheader("Listening highlights")
+    show_stat_cards(highlights)
+
 if yearly_rows:
     st.subheader("Listening by year")
-    yearly_frame = pd.DataFrame(yearly_rows).dropna(subset=["year"])
     if not yearly_frame.empty:
-        yearly_frame["year"] = yearly_frame["year"].astype(int).astype(str)
         chart = px.line(
             yearly_frame,
             x="year",
@@ -247,13 +478,6 @@ if yearly_rows:
     else:
         st.info("No timestamped records are available for this range.")
 
-top_rows = fetch(
-    "/api/v1/analytics/top-artists",
-    {"limit": 20, **(filters or {})},
-)
-country_rows = fetch("/api/v1/analytics/by-country", filters or {})
-device_rows = fetch("/api/v1/analytics/by-device", filters or {})
-location_rows = fetch("/api/v1/analytics/by-location-period", filters or {})
 artwork_unavailable_message = None
 try:
     catalog = get_analytics_json(
@@ -283,33 +507,72 @@ else:
 
 left, right = st.columns(2)
 with left:
-    show_bar_chart("Top artists by listening time", top_rows[:10], "artist_name")
+    show_bar_chart(
+        "Top artists by listening time",
+        top_rows[:10],
+        "artist_name",
+        description="Ranked by total hours across plays; hover or expand for play counts.",
+    )
 with right:
-    show_bar_chart("Listening by device/platform", device_rows[:10], "device")
+    show_bar_chart(
+        "Listening by device/platform",
+        device_rows[:10],
+        "device",
+        description="Platform labels come from the export and can vary by device or app version.",
+    )
 
 left, right = st.columns(2)
 with left:
-    st.caption(
-        "Country is the value in Spotify's export; VPN use can make it differ from "
-        "your physical location."
-    )
-    show_bar_chart("Listening by recorded country", country_rows[:10], "country")
+    show_country_globe(country_rows)
 with right:
-    assigned_locations = [
-        row for row in location_rows if row["location_period"] != "Unassigned"
-    ]
-    if assigned_locations:
+    if ip_city_rows:
+        places = [
+            {
+                **row,
+                "place": (
+                    f"{row['city']}, {row['region']}"
+                    if row["region"] != "Unknown"
+                    else row["city"]
+                ),
+            }
+            for row in sorted(
+                ip_city_rows,
+                key=lambda row: row["listening_hours"],
+                reverse=True,
+            )[:10]
+        ]
         show_bar_chart(
-            "Listening by configured location period",
-            assigned_locations[:10],
-            "location_period",
+            "Listening by estimated IP location",
+            places,
+            "place",
+            description=(
+                "Approximate city/region from local IP lookup. VPNs or proxies may "
+                "show their exit location; raw IPs are not stored."
+            ),
         )
     else:
-        st.subheader("Listening by configured location period")
-        st.info(
-            "No location periods are configured yet. Add date ranges to compare "
-            "listening preferences across places you have lived or traveled."
-        )
+        assigned_locations = [
+            row for row in location_rows if row["location_period"] != "Unassigned"
+        ]
+        if assigned_locations:
+            show_bar_chart(
+                "Listening by configured location period",
+                assigned_locations[:10],
+                "location_period",
+                description="Periods are labels you assign to date ranges in the configuration.",
+            )
+        else:
+            with st.container(border=True):
+                st.subheader("Listening by estimated IP location")
+                st.caption(
+                    "This uses a local GeoLite2 City database; estimates may reflect "
+                    "a VPN or proxy exit location."
+                )
+                st.info(
+                    "No city/region estimates are available yet. Enable local IP "
+                    "geolocation and re-import to populate this chart. Raw IP "
+                    "addresses will not be stored."
+                )
 
 st.divider()
 st.header("Ask your listening history")

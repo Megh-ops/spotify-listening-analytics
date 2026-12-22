@@ -6,6 +6,7 @@ __pycache__/
 !.env.example
 data/
 *.duckdb
+*.mmdb
 Streaming_History_*.json
 takeout-*/
 
