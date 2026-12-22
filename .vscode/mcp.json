@@ -1,0 +1,16 @@
+{
+  "servers": {
+    "listening-history": {
+      "type": "stdio",
+      "command": "${workspaceFolder}/.venv/bin/python",
+      "args": [
+        "-m",
+        "mcp_server.server"
+      ],
+      "env": {
+        "LISTENING_API_URL": "http://127.0.0.1:8000",
+        "PYTHONPATH": "${workspaceFolder}"
+      }
+    }
+  }
+}

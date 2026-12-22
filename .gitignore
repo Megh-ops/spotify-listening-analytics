@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+data/
+*.duckdb
+Streaming_History_*.json
+takeout-*/
+
+# Personal listening-history exports and derived files
+/api_artist_queue.csv
+/data_cleaned_music*.csv
+/spotify_ip_profile.csv
