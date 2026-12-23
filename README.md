@@ -12,6 +12,25 @@ It does not accept every arbitrary JSON format. It recognizes common Spotify exp
 4. **Streamlit** displays the analytics with interactive charts and offers conversational questions about aggregate results.
 5. **MCP server** separately exposes read-only tools for a compatible AI client. It cannot run arbitrary SQL or change your data.
 
+## What each connection sends and receives
+
+In the local setup, the browser connects to Streamlit on port `8501`. It does **not** call the analytics API on `8000` or Ollama on `11434`; the Python services make those requests. All three services bind to loopback by default.
+
+| Connection | Request or data sent | Response or data received |
+| --- | --- | --- |
+| Browser ↔ Streamlit (`127.0.0.1:8501`) | The browser first makes HTTP requests for the app and assets, then automatically opens Streamlit's WebSocket at `/_stcore/stream`. Over it, the browser sends Streamlit's internal interaction messages, such as chat input, button clicks, widget values, and rerun requests. You do not need to construct WebSocket messages yourself. | Streamlit sends UI updates over the same WebSocket: rendered text, chart/table data, widget changes, and status or error messages. |
+| Streamlit → FastAPI (`127.0.0.1:8000`) | HTTP `GET` requests to `/api/v1/...` endpoints. Query parameters may include date filters, limits, track sorting, or pagination offsets. The browser does not make these requests directly. | JSON responses containing analytics aggregates (and optional public catalog metadata for artwork). |
+| FastAPI ↔ DuckDB | The API runs SQL through a local, read-only DuckDB connection to the database file. This is file/process access, not HTTP or a separate port. | Aggregate rows are returned to FastAPI and then serialized as JSON for Streamlit or the MCP server. |
+| Streamlit ↔ Ollama (`127.0.0.1:11434`, optional) | Streamlit sends an HTTP `POST` to Ollama's Anthropic-compatible `/v1/messages` endpoint with the question, conversation, system prompt, and allowed tool descriptions. If Ollama asks for a tool, Streamlit—not Ollama—calls FastAPI, then sends the aggregate tool result back to Ollama. | Ollama returns either text or a request to use an allowed tool. It never connects directly to FastAPI or the browser. |
+| Streamlit ↔ Anthropic (`api.anthropic.com`, optional alternative) | When `AI_PROVIDER=anthropic`, Streamlit sends the question, conversation, tool descriptions, and any aggregate tool results over HTTPS. This sends that information off the computer; the API key is used by the Streamlit server. | Anthropic returns text or a tool request; Streamlit executes allowed tools locally against FastAPI. |
+| FastAPI ↔ Spotify (`accounts.spotify.com`, `api.spotify.com`, optional) | With catalog credentials configured, FastAPI obtains an app token over HTTPS and searches Spotify for artist/album names to match artwork. | Spotify returns public catalog metadata and image URLs. When artwork is shown, the browser also fetches the returned image URL from Spotify's image host. |
+| VS Code MCP client ↔ MCP server | JSON-RPC tool requests and results travel over process standard input/output (`stdio`), not a TCP port. | The MCP server returns tool results; for listening-history data, it makes HTTP `GET` requests to the local FastAPI service on port `8000`. |
+| Importer ↔ local files/database | The import command reads Spotify JSON and, if enabled, the local GeoLite2 file; it writes normalized events to DuckDB. | There is no network response: this is local file access. |
+
+The dashboard and chat normally use aggregate endpoints. A separate `/api/v1/events` endpoint can return individual event rows (without raw IP addresses), but it is not exposed as a chat tool.
+
+The WebSocket path and message format are Streamlit internals, not a public application API. If you put a reverse proxy in front of Streamlit, it must support WebSocket upgrades and keep the connection open. For an HTTPS site, the browser uses a secure WebSocket (`wss`). Do not expose ports `8000` or `11434` publicly. The separate `architecture.html` document also loads Mermaid from jsDelivr to render its diagrams; that external request is only needed when viewing that document.
+
 Raw IP addresses are never stored in DuckDB or returned from the API. Country and device fields from the export remain available. Optional city-level IP lookup is disabled by default and only works with an explicit consent flag and a local GeoLite2 database; it does not send IP addresses to an online lookup service.
 
 ## 1. Set up Python
@@ -126,6 +145,7 @@ Useful endpoints:
 | `/api/v1/summary` | Event, artist, item and listening-hour totals |
 | `/api/v1/analytics/yearly` | Annual listening totals |
 | `/api/v1/analytics/top-artists?limit=20` | Top artists |
+| `/api/v1/analytics/top-tracks?limit=20&offset=0` | Top tracks by play count; add `sort_by=listening_hours` to rank by listening time and `offset` for pagination |
 | `/api/v1/analytics/by-country` | Listening by export country |
 | `/api/v1/analytics/by-device` | Listening by exported platform/device |
 | `/api/v1/analytics/by-location-period` | Listening by configured date/location labels |
@@ -134,6 +154,8 @@ Useful endpoints:
 | `/api/v1/events?limit=5000` | A paginated, IP-free event table |
 
 Analytics endpoints accept optional inclusive `start_date` and `end_date` query parameters in `YYYY-MM-DD` form.
+
+Top-track matching ignores title case, punctuation and extra spaces, and strips recognized trailing labels such as `Live`, `Remix`, `Remastered`, and `Radio Edit`. It keeps artists separate and does not translate song titles.
 
 ## Optional: add Spotify artwork
 
@@ -217,9 +239,40 @@ Windows PowerShell:
 .\.venv\Scripts\streamlit.exe run frontend/app.py --server.address 127.0.0.1
 ```
 
-Streamlit opens the dashboard in your browser. The dashboard shows summary cards, interactive annual and breakdown charts, and (if configured) Spotify artist/album artwork. Its sidebar can filter analytics by date.
+Streamlit opens the dashboard in your browser. The dashboard shows summary cards, an annual chart with play events and listening hours on separate axes, interactive breakdown charts, and (if configured) Spotify artist/album artwork. Its sidebar can filter analytics by date.
 
-The chat can answer questions such as “Who were my top artists last year?” It chooses from a small set of fixed, read-only analytics tools. It cannot send arbitrary SQL, alter the database, or retrieve raw event rows. With local Ollama, the question and tool results stay on the local machine. Country answers are based on Spotify's recorded connection country, which may be affected by VPN use.
+The chat can answer questions such as “Who were my top artists last year?” It chooses from a small set of fixed, read-only analytics tools. It cannot send arbitrary SQL, alter the database, or retrieve raw event rows. Top-song answers show separate rankings by play events and listening hours. Unnumbered simple requests such as “display top songs” show 20 songs per ranking and offer a “Show 20 more songs” button when additional results are available. A simple year-specific artist request such as “top artists in 2020” uses the full inclusive calendar-year date range and returns artists ranked by listening hours. Simple top-N song and year-specific artist questions use the local analytics API directly and bypass Ollama; more complex questions still use the configured model. With local Ollama, the question and tool results stay on the local machine. Country answers are based on Spotify's recorded connection country, which may be affected by VPN use.
+
+### Run a separate synthetic-data demo
+
+The project includes a small sample at `examples/synthetic/demo_history.json`. Its artist names and listening events are fictional, and it contains no IP addresses. The demo database is stored under the ignored `data/` folder, separate from your real listening history.
+
+Build the demo database:
+
+```bash
+.venv/bin/python -m backend.ingest \
+  --input-dir examples/synthetic \
+  --db data/demo_analytics.duckdb
+```
+
+In another terminal, run a separate API against the demo database. The empty Spotify credentials keep the demo API from making Spotify catalog requests:
+
+```bash
+LISTENING_DB_PATH="$PWD/data/demo_analytics.duckdb" \
+SPOTIFY_CLIENT_ID= \
+SPOTIFY_CLIENT_SECRET= \
+  .venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8001
+```
+
+In a third terminal, start a separate dashboard that uses that API:
+
+```bash
+LISTENING_API_URL=http://127.0.0.1:8001 \
+  .venv/bin/streamlit run frontend/app.py \
+  --server.address 127.0.0.1 --server.port 8502
+```
+
+Open `http://127.0.0.1:8502` for the synthetic demo. Your real dashboard remains on port `8501`, using the API on port `8000`.
 
 ## 5. Use the read-only MCP server
 

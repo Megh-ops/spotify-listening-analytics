@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncGenerator, Literal
 
 import duckdb
 from fastapi import FastAPI, HTTPException, Query
@@ -80,6 +82,34 @@ def _records(
         result = connection.execute(sql, params or [])
         columns = [column[0] for column in result.description]
         return [dict(zip(columns, row)) for row in result.fetchall()]
+
+
+_TRACK_VERSION_LABEL = (
+    r"(?:live(?:\s+version)?|remix|remaster(?:ed)?(?:\s+\d{4})?"
+    r"|\d{4}\s+remaster(?:ed)?|radio\s+edit)"
+)
+_TRACK_VERSION_SUFFIX = re.compile(
+    rf"\s*(?:\({_TRACK_VERSION_LABEL}\)|\[{_TRACK_VERSION_LABEL}\]"
+    rf"|[-\u2013\u2014]\s*{_TRACK_VERSION_LABEL})\s*$",
+    re.IGNORECASE,
+)
+
+
+def _normalise_track_title(title: str) -> tuple[str, str, bool]:
+    """Return a display title, matching key, and whether a version suffix was removed."""
+    display_title = unicodedata.normalize("NFKC", title).strip()
+    base_title = display_title
+    while True:
+        shortened_title = _TRACK_VERSION_SUFFIX.sub("", base_title).strip()
+        if shortened_title == base_title:
+            break
+        base_title = shortened_title
+
+    match_title = re.sub(r"[^\w\s]", "", base_title, flags=re.UNICODE)
+    match_key = " ".join(match_title.casefold().split())
+    if not match_key:
+        match_key = " ".join(display_title.casefold().split())
+    return base_title or display_title, match_key, base_title != display_title
 
 
 def _apply_date_filter(
@@ -156,6 +186,94 @@ def top_artists(
     sql += " GROUP BY artist_name ORDER BY listening_hours DESC, play_events DESC LIMIT ?"
     params.append(limit)
     return _records(sql, params)
+
+
+@app.get("/api/v1/analytics/top-tracks")
+def top_tracks(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    sort_by: Literal["play_events", "listening_hours"] = "play_events",
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[dict[str, Any]]:
+    sql = """
+        SELECT
+            content_name AS track_name,
+            artist_name,
+            COUNT(*) AS play_events,
+            COALESCE(SUM(ms_played), 0) AS total_ms_played
+        FROM events
+        WHERE content_type = 'track' AND content_name IS NOT NULL
+    """
+    date_where, params = _where_dates(start_date, end_date)
+    if date_where:
+        sql += " AND " + date_where.removeprefix(" WHERE ")
+    sql += " GROUP BY content_name, artist_name ORDER BY play_events DESC, track_name, artist_name"
+
+    grouped_tracks: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in _records(sql, params):
+        display_title, title_key, removed_version = _normalise_track_title(row["track_name"])
+        artist_name = row["artist_name"] or "Unknown artist"
+        artist_key = " ".join(
+            unicodedata.normalize("NFKC", artist_name).casefold().split()
+        )
+        key = (title_key, artist_key)
+        punctuation_count = sum(
+            not character.isalnum() and not character.isspace()
+            for character in display_title
+        )
+        display_rank = (
+            removed_version,
+            punctuation_count,
+            -row["play_events"],
+            display_title.casefold(),
+            display_title,
+        )
+        track = grouped_tracks.get(key)
+        if track is None:
+            track = {
+                "track_name": display_title,
+                "artist_name": artist_name,
+                "play_events": 0,
+                "total_ms_played": 0,
+                "_display_rank": display_rank,
+            }
+            grouped_tracks[key] = track
+        elif display_rank < track["_display_rank"]:
+            track["track_name"] = display_title
+            track["_display_rank"] = display_rank
+        track["play_events"] += row["play_events"]
+        track["total_ms_played"] += row["total_ms_played"]
+
+    if sort_by == "listening_hours":
+        ordered_tracks = sorted(
+            grouped_tracks.values(),
+            key=lambda track: (
+                -track["total_ms_played"],
+                -track["play_events"],
+                track["track_name"].casefold(),
+                track["artist_name"].casefold(),
+            ),
+        )
+    else:
+        ordered_tracks = sorted(
+            grouped_tracks.values(),
+            key=lambda track: (
+                -track["play_events"],
+                -track["total_ms_played"],
+                track["track_name"].casefold(),
+                track["artist_name"].casefold(),
+            ),
+        )
+    return [
+        {
+            "track_name": track["track_name"],
+            "artist_name": track["artist_name"],
+            "play_events": track["play_events"],
+            "listening_hours": round(track["total_ms_played"] / 3600000.0, 2),
+        }
+        for track in ordered_tracks[offset : offset + limit]
+    ]
 
 
 @app.get("/api/v1/analytics/by-country")

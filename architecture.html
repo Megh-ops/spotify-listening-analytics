@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Architecture and communication guide for the local Spotify listening-history dashboard.">
+  <title>Listening History Dashboard Architecture</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0e1117;
+      --panel: #151a22;
+      --panel-soft: #111820;
+      --text: #e7eee9;
+      --muted: #aeb9b3;
+      --green: #1db954;
+      --border: rgba(255, 255, 255, 0.12);
+      --warning: #f0c674;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background:
+        radial-gradient(ellipse at 12% 0%, rgba(29, 185, 84, 0.12), transparent 34%),
+        var(--bg);
+      color: var(--text);
+      font: 16px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    header,
+    main,
+    footer {
+      width: min(1120px, calc(100% - 32px));
+      margin-inline: auto;
+    }
+
+    header {
+      padding: 48px 0 24px;
+    }
+
+    main {
+      padding-bottom: 48px;
+    }
+
+    h1,
+    h2,
+    h3 {
+      line-height: 1.2;
+    }
+
+    h1 {
+      margin: 8px 0;
+      font-size: clamp(2rem, 5vw, 3.2rem);
+    }
+
+    h2 {
+      margin-top: 0;
+      font-size: 1.6rem;
+    }
+
+    h3 {
+      margin-bottom: 8px;
+    }
+
+    p,
+    li {
+      color: var(--muted);
+    }
+
+    a {
+      color: #8ce5a9;
+    }
+
+    code {
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.08);
+      color: #d7ffe2;
+      overflow-wrap: anywhere;
+    }
+
+    .eyebrow {
+      color: #8ce5a9;
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .lede {
+      max-width: 760px;
+      font-size: 1.1rem;
+    }
+
+    .section,
+    .card {
+      margin: 20px 0;
+      padding: 24px;
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      background: rgba(21, 26, 34, 0.92);
+    }
+
+    .diagram {
+      margin: 18px 0;
+      padding: 18px;
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel-soft);
+    }
+
+    .mermaid {
+      min-width: 680px;
+      text-align: center;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    th,
+    td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+
+    .status,
+    .note {
+      padding: 14px 16px;
+      border-left: 4px solid var(--green);
+      border-radius: 8px;
+      background: rgba(29, 185, 84, 0.08);
+    }
+
+    .warning {
+      border-left-color: var(--warning);
+      background: rgba(240, 198, 116, 0.08);
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+    }
+
+    .grid .card {
+      margin: 0;
+      padding: 18px;
+      background: var(--panel-soft);
+    }
+
+    footer {
+      padding: 0 0 32px;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    @media (max-width: 640px) {
+      header {
+        padding-top: 30px;
+      }
+
+      .section {
+        padding: 18px;
+      }
+
+      .diagram {
+        padding: 10px;
+      }
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      if (window.mermaid) {
+        window.mermaid.initialize({
+          startOnLoad: true,
+          theme: "dark",
+          securityLevel: "strict",
+          themeVariables: {
+            primaryColor: "#183526",
+            primaryTextColor: "#e7eee9",
+            primaryBorderColor: "#1db954",
+            lineColor: "#8ce5a9",
+            secondaryColor: "#151a22",
+            tertiaryColor: "#111820",
+            background: "#111820",
+            mainBkg: "#151a22"
+          }
+        });
+      }
+    });
+  </script>
+</head>
+<body>
+  <header>
+    <div class="eyebrow">Local system guide</div>
+    <h1>Listening History Dashboard</h1>
+    <p class="lede">Architecture overview first, followed by the detailed request flows for charts, chat, data import, and MCP.</p>
+    <p class="status">
+      <strong>Local-only design:</strong> the main dashboard, API, database, and Ollama model run on this computer.
+      The main services were reachable at the last check; this status is only a snapshot.
+    </p>
+  </header>
+
+  <main>
+    <section class="section" id="overview">
+      <h2>1. Overview</h2>
+      <p>
+        The browser displays the Streamlit dashboard. Streamlit asks the FastAPI service for analytics;
+        FastAPI reads the local DuckDB database. For chat, Streamlit also talks to Ollama on this computer.
+        The importer is a separate command, not a network service.
+      </p>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+  Browser["Your browser"]
+  UI["Streamlit dashboard, port 8501"]
+  API["FastAPI analytics API, port 8000"]
+  DB[("Local DuckDB analytics database")]
+  Ollama["Ollama local model, port 11434"]
+  SpotifyJSON["Spotify history JSON"]
+  GeoLite["Local GeoLite2 City file, optional"]
+  Importer["Local import command"]
+  VSCode["VS Code MCP client"]
+  MCP["MCP server, stdio and no port"]
+  Spotify["Spotify Web API, optional artwork"]
+
+  Browser -->|"HTTP and WebSocket"| UI
+  UI -->|"HTTP analytics and fast top-song requests"| API
+  API -->|"Read analytics"| DB
+  UI -->|"Other local chat requests"| Ollama
+
+  SpotifyJSON --> Importer
+  GeoLite -->|"Offline lookup, if enabled"| Importer
+  Importer -->|"Events plus city and region labels"| DB
+
+  VSCode -->|"stdio tool requests"| MCP
+  MCP -->|"stdio tool responses"| VSCode
+  MCP -->|"HTTP requests"| API
+
+  API -.->|"Optional catalog lookup"| Spotify
+  Spotify -.->|"Artist and album metadata"| API
+        </pre>
+      </div>
+
+      <h3>Main service ports</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Port</th><th>Component</th><th>What it does</th><th>Last observed</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>8501</code></td><td>Streamlit</td><td>Serves the dashboard to your browser.</td><td>HTTP 200</td></tr>
+            <tr><td><code>8000</code></td><td>FastAPI</td><td>Provides analytics endpoints backed by DuckDB.</td><td>HTTP 200</td></tr>
+            <tr><td><code>11434</code></td><td>Ollama</td><td>Runs the local language model for chat.</td><td>HTTP 200</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        These services are configured for loopback addresses such as <code>127.0.0.1</code>, not as a public website.
+        MCP is a separate process started by VS Code over standard input/output; it does not have a TCP port.
+      </p>
+    </section>
+
+    <section class="section" id="dashboard-flow">
+      <h2>2. Detailed dashboard and chat flow</h2>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+  actor You
+  participant Browser
+  participant UI as Streamlit on 8501
+  participant Ollama as Ollama on 11434
+  participant API as FastAPI on 8000
+  participant DB as Local DuckDB
+
+  You->>Browser: Open dashboard
+  Browser->>UI: Load page and send interactions
+  UI->>API: Request chart data over HTTP
+  API->>DB: Run analytics query
+  DB-->>API: Return aggregate results
+  API-->>UI: Return JSON
+  UI-->>Browser: Render charts
+
+  You->>UI: Ask a listening-history question
+  alt Simple top-N song question
+    UI->>API: Request top tracks directly
+    API->>DB: Group and rank tracks
+    DB-->>API: Return track rankings
+    API-->>UI: Return JSON
+    UI-->>You: Display formatted results, no Ollama call
+  else Other question
+    UI->>Ollama: Send question and approved tool definitions
+    Ollama-->>UI: Request an allowed analytics tool
+    UI->>API: Request aggregate data from an endpoint
+    API->>DB: Run the requested aggregate query
+    DB-->>API: Return counts, hours, or rankings
+    API-->>UI: Return JSON
+    UI->>Ollama: Send the aggregate tool result
+    Ollama-->>UI: Return a natural-language answer
+    UI-->>You: Display answer
+  end
+        </pre>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <h3>Dashboard queries</h3>
+          <p>Streamlit requests totals and chart data from FastAPI. The browser does not connect directly to DuckDB.</p>
+        </div>
+        <div class="card">
+          <h3>Chat safety boundary</h3>
+          <p>The model cannot query DuckDB directly. Streamlit runs only its allow-listed analytics tools and sends aggregate results back to Ollama.</p>
+        </div>
+        <div class="card">
+          <h3>Optional hosted providers</h3>
+          <p>The default is local Ollama. If Anthropic is selected instead, the question and aggregate tool results are sent to Anthropic.</p>
+        </div>
+      </div>
+
+      <h3>Typical read-only API endpoints</h3>
+      <ul>
+        <li><code>/api/v1/summary</code> and <code>/api/v1/analytics/yearly</code></li>
+        <li><code>/api/v1/analytics/top-artists</code> and <code>/api/v1/analytics/top-tracks</code></li>
+        <li><code>/api/v1/analytics/by-country</code> and <code>/api/v1/analytics/by-device</code></li>
+        <li><code>/api/v1/analytics/by-location-period</code> and <code>/api/v1/analytics/by-ip-city</code></li>
+        <li><code>/api/v1/spotify/enrichment</code> optionally returns public artist and album catalog metadata for artwork.</li>
+      </ul>
+    </section>
+
+    <section class="section" id="import-flow">
+      <h2>3. Data import and IP-derived city labels</h2>
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+  JSON["Spotify export JSON files"]
+  MMDB["Local GeoLite2 City database"]
+  Command["Local importer with explicit geolocation consent"]
+  DuckDB[("Local analytics database")]
+
+  JSON --> Command
+  MMDB -->|"Local lookup only"| Command
+  Command -->|"Normalized events, city and region labels"| DuckDB
+        </pre>
+      </div>
+      <ul>
+        <li>The importer is run manually; it is not one of the three network services.</li>
+        <li>IP lookup only happens when the explicit <code>--allow-ip-geolocation</code> option is used.</li>
+        <li>Raw IP addresses are used for the local lookup but are not stored in DuckDB or returned by the API.</li>
+        <li>City and region estimates can be inaccurate, especially when a VPN, mobile network, or shared connection is involved.</li>
+      </ul>
+    </section>
+
+    <section class="section" id="mcp-flow">
+      <h2>4. MCP communication</h2>
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+  participant Client as VS Code MCP client
+  participant MCP as MCP server process
+  participant API as FastAPI on 8000
+  participant DB as Local DuckDB
+
+  Client->>MCP: Invoke an approved tool over stdio
+  MCP->>API: Request aggregate data over HTTP
+  API->>DB: Run analytics query
+  DB-->>API: Return aggregate results
+  API-->>MCP: Return JSON
+  MCP-->>Client: Return tool result over stdio
+        </pre>
+      </div>
+      <p>
+        MCP is optional and separate from the Streamlit dashboard. VS Code starts the MCP server as a process;
+        that process calls the same FastAPI API on port 8000. MCP exposes read-only aggregate tools, including
+        the optional city/region aggregates, but not raw IP addresses.
+      </p>
+    </section>
+
+    <section class="section" id="optional-demo">
+      <h2>5. Optional synthetic-data demo</h2>
+      <p>
+        A separate local demo can use ports <code>8001</code> (demo API) and <code>8502</code> (demo dashboard),
+        with its own synthetic DuckDB file. At the last status check, neither demo port was responding.
+        Starting the demo does not need to replace the real-data services on ports 8000 and 8501.
+      </p>
+      <div class="note warning">
+        Port numbers are local connection points, not separate computers. Keeping services on
+        <code>127.0.0.1</code> means they are intended to be reachable only from this computer.
+      </div>
+    </section>
+
+    <section class="section" id="privacy">
+      <h2>6. Privacy and external connections</h2>
+      <ul>
+        <li>Spotify history and the analytics database stay on this computer in the local setup.</li>
+        <li>Ollama runs locally at <code>127.0.0.1:11434</code>; the chat tools return aggregates, not raw event rows or IPs.</li>
+        <li>The GeoLite2 file is local and is not sent to an IP lookup service.</li>
+        <li>If Spotify artwork credentials are configured, FastAPI can contact Spotify's public catalog API for metadata and image URLs.</li>
+        <li>The current architecture is not a public deployment. Publishing the app would require a separately designed, privacy-reviewed hosting setup.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    Architecture reference for the local listening-history project. Mermaid diagrams load from jsDelivr;
+    if the CDN is unavailable, the Mermaid diagram source remains in the page.
+  </footer>
+</body>
+</html>

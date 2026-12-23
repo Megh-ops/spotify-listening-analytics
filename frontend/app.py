@@ -13,9 +13,11 @@ from typing import Any
 import anthropic
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import pycountry
 import streamlit as st
 from dotenv import load_dotenv
+from plotly.subplots import make_subplots
 
 # Streamlit adds the app folder, not always the project root, to Python's import path.
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +25,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from analytics_client import get_analytics_json
-from frontend.assistant import run_chat_turn
+from frontend.assistant import (
+    fast_top_artists_year_answer,
+    fast_top_tracks_answer,
+    run_chat_turn,
+)
 
 load_dotenv()
 
@@ -438,24 +444,50 @@ if highlights:
 if yearly_rows:
     st.subheader("Listening by year")
     if not yearly_frame.empty:
-        chart = px.line(
-            yearly_frame,
-            x="year",
-            y="listening_hours",
-            markers=True,
-            custom_data=["play_events", "unique_artists", "unique_items"],
-            labels={"year": "Year", "listening_hours": "Listening hours"},
-        )
-        chart.update_traces(
-            line=dict(color="#1db954", width=3),
-            marker=dict(size=9, color="#8ce5a9", line=dict(width=2, color="#0e1117")),
-            hovertemplate=(
-                "<b>%{x}</b><br>Listening hours: %{y:,.1f}"
-                "<br>Play events: %{customdata[0]:,}"
-                "<br>Unique artists: %{customdata[1]:,}"
-                "<br>Unique items: %{customdata[2]:,}"
-                "<extra></extra>"
+        chart = make_subplots(specs=[[{"secondary_y": True}]])
+        chart.add_trace(
+            go.Bar(
+                x=yearly_frame["year"],
+                y=yearly_frame["play_events"],
+                name="Play events",
+                marker_color="#3c78d8",
+                customdata=yearly_frame[
+                    ["listening_hours", "unique_artists", "unique_items"]
+                ],
+                hovertemplate=(
+                    "<b>%{x}</b><br>Play events: %{y:,}"
+                    "<br>Listening hours: %{customdata[0]:,.1f}"
+                    "<br>Unique artists: %{customdata[1]:,}"
+                    "<br>Unique items: %{customdata[2]:,}"
+                    "<extra></extra>"
+                ),
             ),
+            secondary_y=False,
+        )
+        chart.add_trace(
+            go.Scatter(
+                x=yearly_frame["year"],
+                y=yearly_frame["listening_hours"],
+                name="Listening hours",
+                mode="lines+markers",
+                line=dict(color="#1db954", width=3),
+                marker=dict(
+                    size=9,
+                    color="#8ce5a9",
+                    line=dict(width=2, color="#0e1117"),
+                ),
+                customdata=yearly_frame[
+                    ["play_events", "unique_artists", "unique_items"]
+                ],
+                hovertemplate=(
+                    "<b>%{x}</b><br>Listening hours: %{y:,.1f}"
+                    "<br>Play events: %{customdata[0]:,}"
+                    "<br>Unique artists: %{customdata[1]:,}"
+                    "<br>Unique items: %{customdata[2]:,}"
+                    "<extra></extra>"
+                ),
+            ),
+            secondary_y=True,
         )
         chart.update_layout(
             template="plotly_dark",
@@ -464,13 +496,21 @@ if yearly_rows:
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(0,0,0,0)",
             font=dict(color="#e7eee9"),
-            xaxis=dict(showgrid=False, title=None),
-            yaxis=dict(
-                showgrid=True,
-                gridcolor="rgba(255,255,255,0.10)",
-                title="Listening hours",
-                rangemode="tozero",
-            ),
+            legend=dict(orientation="h", y=1.08, x=0),
+        )
+        chart.update_xaxes(showgrid=False, title=None)
+        chart.update_yaxes(
+            title_text="Play events",
+            showgrid=True,
+            gridcolor="rgba(255,255,255,0.10)",
+            rangemode="tozero",
+            secondary_y=False,
+        )
+        chart.update_yaxes(
+            title_text="Listening hours",
+            showgrid=False,
+            rangemode="tozero",
+            secondary_y=True,
         )
         st.plotly_chart(chart, width="stretch", config={"displayModeBar": False})
         with st.expander("View yearly data"):
@@ -595,27 +635,88 @@ if "chat_display" not in st.session_state:
 if "chat_messages" not in st.session_state:
     st.session_state.chat_messages = []
 
-for message in st.session_state.chat_display:
+for message_index, message in enumerate(st.session_state.chat_display):
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+        next_offset = message.get("top_tracks_next_offset")
+        if next_offset is not None and st.button(
+            "Show 20 more songs",
+            key=f"show_more_top_tracks_{message_index}",
+        ):
+            try:
+                with st.spinner("Loading more songs..."):
+                    next_page = fast_top_tracks_answer(
+                        message["top_tracks_query"],
+                        API_BASE_URL,
+                        offset=next_offset,
+                    )
+                if next_page is None:
+                    raise RuntimeError("Unable to load the next top-songs page.")
+                next_answer, has_more = next_page
+            except ValueError as error:
+                st.error(str(error))
+            except RuntimeError as error:
+                st.error(str(error))
+            except anthropic.APIError as error:
+                st.error(f"{AI_PROVIDER.title()} chat request failed: {error}")
+            else:
+                message["content"] += f"\n\n{next_answer}"
+                if has_more:
+                    message["top_tracks_next_offset"] = next_offset + 20
+                else:
+                    message.pop("top_tracks_next_offset")
+                if (
+                    st.session_state.chat_messages
+                    and st.session_state.chat_messages[-1]["role"] == "assistant"
+                    and isinstance(st.session_state.chat_messages[-1]["content"], str)
+                ):
+                    st.session_state.chat_messages[-1]["content"] += (
+                        f"\n\n{next_answer}"
+                    )
+                st.rerun()
 
-question = st.chat_input("Ask about artists, listening time, years, country or device…")
+question = st.chat_input("Ask about songs, artists, listening time, years, country or device…")
 if question:
     st.session_state.chat_display.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
     with st.chat_message("assistant"):
+        top_tracks_has_more = False
         try:
-            with st.spinner(f"{AI_PROVIDER.title()} is generating your answer..."):
-                messages, answer = run_chat_turn(
-                    st.session_state.chat_messages,
-                    question,
-                    AI_PROVIDER,
-                    AI_MODEL,
-                    API_BASE_URL,
-                    api_key=ANTHROPIC_API_KEY,
-                    ollama_base_url=OLLAMA_BASE_URL,
-                )
+            fast_artist_answer = fast_top_artists_year_answer(
+                question,
+                API_BASE_URL,
+            )
+            fast_track_answer = (
+                None
+                if fast_artist_answer is not None
+                else fast_top_tracks_answer(question, API_BASE_URL)
+            )
+            if fast_artist_answer is not None:
+                answer = fast_artist_answer
+                messages = [
+                    *st.session_state.chat_messages,
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ]
+            elif fast_track_answer is None:
+                with st.spinner(f"{AI_PROVIDER.title()} is generating your answer..."):
+                    messages, answer = run_chat_turn(
+                        st.session_state.chat_messages,
+                        question,
+                        AI_PROVIDER,
+                        AI_MODEL,
+                        API_BASE_URL,
+                        api_key=ANTHROPIC_API_KEY,
+                        ollama_base_url=OLLAMA_BASE_URL,
+                    )
+            else:
+                answer, top_tracks_has_more = fast_track_answer
+                messages = [
+                    *st.session_state.chat_messages,
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ]
         except ValueError as error:
             st.error(str(error))
         except RuntimeError as error:
@@ -625,6 +726,13 @@ if question:
         else:
             st.markdown(answer)
             st.session_state.chat_messages = messages
-            st.session_state.chat_display.append(
-                {"role": "assistant", "content": answer}
-            )
+            assistant_message = {"role": "assistant", "content": answer}
+            if top_tracks_has_more:
+                assistant_message["top_tracks_query"] = question
+                assistant_message["top_tracks_next_offset"] = 20
+            st.session_state.chat_display.append(assistant_message)
+            if top_tracks_has_more:
+                st.button(
+                    "Show 20 more songs",
+                    key=f"show_more_top_tracks_{len(st.session_state.chat_display) - 1}",
+                )
